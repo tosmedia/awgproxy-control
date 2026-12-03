@@ -27,6 +27,7 @@ var version = "dev"
 
 type Settings struct {
 	Guard        bool `json:"guard"`
+	StrictOff    bool `json:"strict_off"` // строгий режим включён по умолчанию; true — пользователь его выключил
 	NoAutoUpdate bool `json:"no_auto_update"`
 }
 
@@ -79,6 +80,23 @@ func setAutoUpdate(on bool) {
 }
 
 func quitApp() { tray.Quit() }
+
+// strictWanted — строгий режим должен быть включён (по умолчанию да, пока пользователь сам его не выключил).
+func strictWanted() bool {
+	if !killSwitchSupported() {
+		return false
+	}
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return !settings.StrictOff
+}
+
+func setStrictOff(off bool) {
+	settingsMu.Lock()
+	settings.StrictOff = off
+	settingsMu.Unlock()
+	saveSettings()
+}
 
 func setGuard(on bool) {
 	settingsMu.Lock()
@@ -484,22 +502,81 @@ func onReady() {
 
 var ksBusy atomic.Bool
 
+// toggleKillSwitch — пункт меню «Строгий режим».
 func toggleKillSwitch() {
+	if killSwitchActive() || ksWanted() {
+		setStrictOff(true)
+		disableKillSwitch()
+		return
+	}
+	setStrictOff(false)
+	strictPrompted.Store(false)
+	if !guardOn() {
+		setGuard(true)
+		guardTakeover()
+	}
+	s := getStatus()
+	if s.TunnelIP == "" || !s.ProxyOn {
+		setInfo("Включаю VPN, затем строгий режим…")
+		go func() {
+			vpnEnable()
+			strictAuto()
+		}()
+		return
+	}
+	enableKillSwitch()
+}
+
+var strictPrompted atomic.Bool // пароль администратора уже спрашивали в этом запуске
+
+// strictAuto включает строгий режим сам, как только VPN заработал (по умолчанию режим всегда включён).
+func strictAuto() {
+	if !strictWanted() || busy.Load() || ksBusy.Load() {
+		return
+	}
+	if killSwitchActive() {
+		return
+	}
+	if !guardOn() {
+		setGuard(true)
+		guardTakeover()
+		connLog("строгий режим по умолчанию: сторож включён, чтобы поднять VPN")
+		go guardPass(true)
+	}
+	s := getStatus()
+	if s.TunnelIP == "" || !s.ProxyOn {
+		return // сторож сначала поднимет VPN
+	}
+	if !ksInstalled() {
+		if strictPrompted.Load() {
+			return
+		}
+		strictPrompted.Store(true)
+	}
+	go enableKillSwitch()
+}
+
+func disableKillSwitch() {
 	if !ksBusy.CompareAndSwap(false, true) {
 		return
 	}
 	defer func() { ksBusy.Store(false); updateMenu() }()
 	updateMenu()
-	if killSwitchActive() {
-		setInfo("Выключаю строгий режим…")
-		if err := setKillSwitch(false); err != nil {
-			setInfo("Строгий режим не выключился: " + err.Error())
-			return
-		}
-		connLog("пользователь: строгий режим ВЫКЛЮЧЕН")
-		setInfo("Строгий режим выключен")
+	setInfo("Выключаю строгий режим…")
+	if err := setKillSwitch(false); err != nil {
+		setInfo("Строгий режим не выключился: " + err.Error())
 		return
 	}
+	connLog("пользователь: строгий режим ВЫКЛЮЧЕН")
+	setInfo("Строгий режим выключен (сам больше не включится, пока не включите в меню)")
+}
+
+func enableKillSwitch() {
+	if !ksBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer func() { ksBusy.Store(false); updateMenu() }()
+	updateMenu()
 	s := getStatus()
 	if s.TunnelIP == "" || !s.ProxyOn {
 		setInfo("Сначала включите VPN и дождитесь зелёного значка — иначе интернет пропадёт")
@@ -508,19 +585,24 @@ func toggleKillSwitch() {
 	if ksInstalled() {
 		setInfo("Включаю строгий режим…")
 	} else {
-		setInfo("Первое включение: macOS спросит пароль администратора…")
+		setInfo("Строгий режим: macOS один раз спросит пароль администратора…")
 	}
 	if err := setKillSwitch(true); err != nil {
+		if strings.Contains(err.Error(), "отменена") {
+			setStrictOff(true)
+			setInfo("Строгий режим не включён: установка отменена. Включить — пункт «Строгий режим» в меню")
+			return
+		}
 		setInfo("Строгий режим не включён: " + err.Error())
 		return
 	}
-	connLog("пользователь: строгий режим ВКЛЮЧЁН — интернет только через туннель")
+	connLog("строгий режим ВКЛЮЧЁН — интернет только через туннель")
 	if !guardOn() {
 		setGuard(true)
 		guardTakeover()
 		go guardPass(true)
 	}
-	setInfo("Строгий режим включён: без Армении интернета нет (сторож тоже включён)")
+	setInfo("Строгий режим включён: без Армении интернета нет")
 	go refresh()
 }
 
@@ -583,6 +665,7 @@ func vpnDisable() {
 	defer endBusy()
 	connLog("пользователь: «Выключить VPN»")
 	setGuard(false)
+	setStrictOff(true) // пользователь сам выбрал «напрямую» — строгий режим сам не включится
 	ksOff := ""
 	if killSwitchActive() || ksWanted() {
 		if err := setKillSwitch(false); err != nil {
@@ -782,11 +865,13 @@ func hasNetwork() bool { return netSignature() != "" }
 
 func loop() {
 	refresh()
+	strictAuto()
 	if guardOn() {
 		guardTakeover()
 		guardPass(true)
 		refresh()
 	}
+	strictAuto()
 	sig := netSignature()
 	last := time.Now()
 	t := time.NewTicker(5 * time.Second)
@@ -806,6 +891,7 @@ func loop() {
 			if !busy.Load() {
 				refresh()
 			}
+			strictAuto()
 		}
 	}
 }
