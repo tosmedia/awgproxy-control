@@ -26,9 +26,17 @@ func client(viaTunnel bool, timeout time.Duration) *http.Client {
 	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
-func publicIP(viaTunnel bool) string {
+func publicIP(viaTunnel bool) string { return publicIPT(viaTunnel, 8*time.Second) }
+
+// publicIPT — то же, но обе попытки вместе укладываются в t.
+func publicIPT(viaTunnel bool, t time.Duration) string {
+	end := time.Now().Add(t)
 	for _, u := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
-		resp, err := client(viaTunnel, 8*time.Second).Get(u)
+		left := time.Until(end)
+		if left < 300*time.Millisecond {
+			break
+		}
+		resp, err := client(viaTunnel, left).Get(u)
 		if err != nil {
 			continue
 		}

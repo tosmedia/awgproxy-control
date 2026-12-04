@@ -633,7 +633,7 @@ func endBusy() {
 }
 
 func vpnEnable() {
-	if !startBusy("Включаю VPN, жду ответа сервера (до 25 с)…") {
+	if !startBusy("Включаю VPN, жду ответа сервера (до 10 с)…") {
 		return
 	}
 	defer endBusy()
@@ -644,11 +644,18 @@ func vpnEnable() {
 		refresh()
 		return
 	}
-	ip := waitTunnel(25 * time.Second)
+	ip := waitTunnel(connectTimeout)
 	if ip == "" {
-		setInfo("Сервер не ответил за 25 с — прокси не включаю, чтобы не пропал интернет")
-		refresh()
-		return
+		cur := activeProfile()
+		connLog("сервер %s не ответил за 10 с — пробую другие", cur)
+		if alt, aip := tryOtherProfiles(cur); alt != "" {
+			ip = aip
+			setInfo("«" + profileTitle(cur) + "» не ответил — переключил на «" + profileTitle(alt) + "»")
+		} else {
+			setInfo("Ни один сервер не ответил за 10 с — прокси не включаю, чтобы не пропал интернет")
+			refresh()
+			return
+		}
 	}
 	if err := setProxy(true); err != nil {
 		setInfo("Прокси: " + err.Error())
@@ -686,15 +693,61 @@ func vpnDisable() {
 	refresh()
 }
 
+// connectTimeout — жёсткий предел ожидания ответа сервера при включении и переключении.
+const connectTimeout = 10 * time.Second
+
+// waitTunnel ждёт ответа через туннель не дольше d (каждая проверка укладывается в остаток).
 func waitTunnel(d time.Duration) string {
 	end := time.Now().Add(d)
-	for time.Now().Before(end) {
-		if ip := publicIP(true); ip != "" {
+	for {
+		left := time.Until(end)
+		if left < 500*time.Millisecond {
+			return ""
+		}
+		t := left
+		if t > 4*time.Second {
+			t = 4 * time.Second
+		}
+		if ip := publicIPT(true, t); ip != "" {
 			return ip
 		}
-		time.Sleep(2 * time.Second)
+		if time.Until(end) > time.Second {
+			time.Sleep(time.Second)
+		}
 	}
-	return ""
+}
+
+// tryOtherProfiles по очереди пробует остальные профили (по 10 с каждый).
+// Возвращает имя ответившего и IP; если никто не ответил — возвращает прежний конфиг.
+func tryOtherProfiles(cur string) (string, string) {
+	old, err := os.ReadFile(activeConf())
+	if err != nil {
+		return "", ""
+	}
+	for _, name := range listProfiles() {
+		if name == cur {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(profilesDir(), name+".conf"))
+		if err != nil {
+			continue
+		}
+		setInfo("Пробую «" + profileTitle(name) + "» (до 10 с)…")
+		if os.WriteFile(activeConf(), ensureListeners(data), 0o600) != nil {
+			continue
+		}
+		_ = restartTunnel()
+		if ip := waitTunnel(connectTimeout); ip != "" {
+			_ = os.WriteFile(activeProfileFile(), []byte(name+"\n"), 0o600)
+			ksRefresh()
+			connLog("автопереключение на %s — %s", name, ip)
+			return name, ip
+		}
+		connLog("сервер %s тоже не ответил", name)
+	}
+	_ = os.WriteFile(activeConf(), old, 0o600)
+	_ = restartTunnel()
+	return "", ""
 }
 
 func switchProfile(name string) {
@@ -714,7 +767,7 @@ func switchProfile(name string) {
 		setInfo("Не читается текущий конфиг: " + err.Error())
 		return
 	}
-	setInfo("Переключаю на «" + profileTitle(name) + "», жду до 30 с…")
+	setInfo("Переключаю на «" + profileTitle(name) + "», жду до 10 с…")
 	if err := os.WriteFile(activeConf(), data, 0o600); err != nil {
 		setInfo("Не записать конфиг: " + err.Error())
 		return
@@ -723,14 +776,14 @@ func switchProfile(name string) {
 	if err := restartTunnel(); err != nil {
 		log.Println("restart:", err)
 	}
-	if ip := waitTunnel(30 * time.Second); ip != "" {
+	if ip := waitTunnel(connectTimeout); ip != "" {
 		_ = os.WriteFile(activeProfileFile(), []byte(name+"\n"), 0o600)
 		ksRefresh()
 		setInfo("Сервер: " + profileTitle(name) + " — " + ip)
 	} else {
 		_ = os.WriteFile(activeConf(), old, 0o600)
 		_ = restartTunnel()
-		setInfo("«" + profileTitle(name) + "» не ответил — вернул прежний сервер")
+		setInfo("«" + profileTitle(name) + "» не ответил за 10 с — вернул прежний сервер")
 	}
 	refresh()
 }
