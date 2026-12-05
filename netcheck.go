@@ -102,3 +102,34 @@ func placeOf(ip string, viaTunnel bool) string {
 	}
 	return p
 }
+
+// traceIP — IP через Cloudflare без DNS и TLS (http://1.1.1.1/cdn-cgi/trace): быстрее и не зависит от ipify.
+func traceIP(viaTunnel bool, t time.Duration) string {
+	resp, err := client(viaTunnel, t).Get("http://1.1.1.1/cdn-cgi/trace")
+	if err != nil {
+		return ""
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	resp.Body.Close()
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "ip=") {
+			if ip := strings.TrimSpace(l[3:]); net.ParseIP(ip) != nil {
+				return ip
+			}
+		}
+	}
+	return ""
+}
+
+// tunnelIP — ответ через туннель: Cloudflare и ipify параллельно, первый ответивший (не дольше t).
+func tunnelIP(t time.Duration) string {
+	ch := make(chan string, 2)
+	go func() { ch <- traceIP(true, t) }()
+	go func() { ch <- publicIPT(true, t) }()
+	for i := 0; i < 2; i++ {
+		if ip := <-ch; ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
