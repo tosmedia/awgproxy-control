@@ -165,6 +165,7 @@ func installRelease(r *release) {
 		return
 	}
 	log.Println("обновлено до", r.version(), "— перезапуск")
+	connLog("приложение обновлено %s → %s, перезапуск", version, r.version())
 	setInfo("Обновлено до " + r.version() + ", перезапускаю…")
 	if err := relaunch(); err != nil {
 		setInfo("Обновлено до " + r.version() + " — перезапустите приложение вручную")

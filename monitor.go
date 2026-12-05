@@ -59,14 +59,69 @@ func connLog(format string, a ...any) {
 
 // probe — один короткий запрос: через туннель (HTTP-прокси 1081) или напрямую.
 func probe(viaTunnel bool) (time.Duration, bool) {
+	d, err := probeURLOnce(viaTunnel, probeURL)
+	return d, err == nil
+}
+
+var (
+	lastProbeErr string    // причина последней неудачной проверки — пишется в журнал при обрыве
+	lastDNSLog   time.Time // когда последний раз писали о сбое DNS через туннель
+)
+
+func probeURLOnce(viaTunnel bool, u string) (time.Duration, error) {
 	c := client(viaTunnel, probeTimeout)
 	t0 := time.Now()
-	resp, err := c.Get(probeURL)
+	resp, err := c.Get(u)
 	if err != nil {
-		return 0, false
+		return 0, err
 	}
 	resp.Body.Close()
-	return time.Since(t0), resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return time.Since(t0), nil
+}
+
+// probeTunnel — две проверки параллельно: по имени (cp.cloudflare.com, нужен DNS через туннель)
+// и по IP (1.1.1.1, без DNS). Удачна, если ответила хотя бы одна; причина неудачи запоминается.
+func probeTunnel() (time.Duration, bool) {
+	type res struct {
+		d   time.Duration
+		err error
+	}
+	byName, byIP := make(chan res, 1), make(chan res, 1)
+	go func() { d, err := probeURLOnce(true, probeURL); byName <- res{d, err} }()
+	go func() { d, err := probeURLOnce(true, "http://1.1.1.1/cdn-cgi/trace"); byIP <- res{d, err} }()
+	n, i := <-byName, <-byIP
+	switch {
+	case n.err == nil:
+		return n.d, true
+	case i.err == nil:
+		if time.Since(lastDNSLog) > time.Minute { // не чаще раза в минуту
+			lastDNSLog = time.Now()
+			connLog("через туннель: по IP отвечает (%d мс), по имени нет — сбой DNS через туннель: %s", i.d.Milliseconds(), shortErr(n.err))
+		}
+		return i.d, true
+	default:
+		lastProbeErr = "по имени: " + shortErr(n.err) + "; по IP: " + shortErr(i.err)
+		return 0, false
+	}
+}
+
+func shortErr(err error) string {
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "no such host") || strings.Contains(s, "lookup"):
+		return "DNS не ответил"
+	case strings.Contains(s, "Client.Timeout") || strings.Contains(s, "timeout"):
+		return "таймаут"
+	case strings.Contains(s, "connection refused"):
+		return "прокси 1081 не принимает (туннель не запущен?)"
+	}
+	if len(s) > 120 {
+		s = s[:120]
+	}
+	return s
 }
 
 func fmtDur(d time.Duration) string {
@@ -90,9 +145,9 @@ func monitorLoop() {
 			case pid == 0:
 				connLog("процесс туннеля ОСТАНОВЛЕН (был %d)", lastPID)
 			case lastPID == 0:
-				connLog("процесс туннеля запущен (номер %d)", pid)
+				connLog("процесс туннеля запущен (номер %d, сервер %s, %s)", pid, orDash(activeProfile()), endpointOf(activeConf()))
 			default:
-				connLog("процесс туннеля ПЕРЕЗАПУЩЕН (%d → %d)", lastPID, pid)
+				connLog("процесс туннеля ПЕРЕЗАПУЩЕН (%d → %d, сервер %s, %s)", lastPID, pid, orDash(activeProfile()), endpointOf(activeConf()))
 			}
 			lastPID = pid
 		}
@@ -116,7 +171,7 @@ func monitorLoop() {
 			monMu.Unlock()
 			continue
 		}
-		lat, ok := probe(true)
+		lat, ok := probeTunnel()
 		monMu.Lock()
 		checks++
 		if ok {
@@ -141,10 +196,10 @@ func monitorLoop() {
 				running := tunnelRunning()
 				monMu.Lock()
 				curOutage = &outage{start: time.Now().Add(-probeEvery * (failsToOutage - 1)), directOK: direct, tunnelUp: running}
-				connLog("ОБРЫВ: через туннель нет ответа уже %s; интернет напрямую: %s; процесс туннеля: %s",
-					fmtDur(probeEvery*failsToOutage),
+				connLog("ОБРЫВ: через туннель нет ответа уже %s; сервер %s (%s); интернет напрямую: %s; процесс туннеля: %s; причина: %s",
+					fmtDur(probeEvery*failsToOutage), orDash(activeProfile()), endpointOf(activeConf()),
 					directText(direct),
-					map[bool]string{true: "запущен", false: "ОСТАНОВЛЕН"}[running])
+					map[bool]string{true: "запущен", false: "ОСТАНОВЛЕН"}[running], lastProbeErr)
 				monMu.Unlock()
 				refresh()
 				monMu.Lock()
@@ -226,5 +281,5 @@ func directText(direct bool) string {
 	if killSwitchActive() {
 		return "не проверить (строгий режим закрывает прямой выход)"
 	}
-	return map[bool]string{true: "ЕСТЬ (значит, не отвечает M6 или путь до него)", false: "НЕТ (пропал интернет у этого компьютера)"}[direct]
+	return map[bool]string{true: "ЕСТЬ (значит, не отвечает сервер или путь до него)", false: "НЕТ (пропал интернет у этого компьютера)"}[direct]
 }
