@@ -214,7 +214,7 @@ func logState(s Status) {
 	if changed {
 		connLog("СОСТОЯНИЕ: %s; напрямую: %s; сторож: %s; строгий режим: %s; закреплён: %s",
 			st, orDash(s.DirectIP), map[bool]string{true: "вкл", false: "выкл"}[guardOn()],
-			map[bool]string{true: "вкл", false: "выкл"}[killSwitchActive()], orDash(pinned()))
+			strictText(), orDash(pinned()))
 	}
 }
 
@@ -334,7 +334,7 @@ func updateMenu() {
 		}
 	}
 	if mKill != nil {
-		if killSwitchActive() {
+		if strictArmed() {
 			mKill.Check()
 		} else {
 			mKill.Uncheck()
@@ -397,8 +397,8 @@ func onReady() {
 	mGuard = tray.AddMenuItemCheckbox("Всегда через Армению (сторож)",
 		"В любой сети сам включает прокси и перезапускает туннель", guardOn())
 	if killSwitchSupported() {
-		mKill = tray.AddMenuItemCheckbox("Строгий режим: без Армении — без интернета",
-			"Брандмауэр пропускает наружу только туннель к серверу. Если сервер молчит — интернета нет ни у одной программы", killSwitchActive())
+		mKill = tray.AddMenuItemCheckbox("Строгий режим: обрыв VPN — без интернета",
+			"Пока VPN работает, ничего не закрывает. Если туннель оборвался — интернет мимо туннеля закрыт до восстановления", strictArmed())
 	}
 	mPin = tray.AddMenuItemCheckbox("Только через этот сервер (закрепить)",
 		"Компьютер ходит только через выбранный сервер; на другие сам не переходит", pinned() != "")
@@ -577,9 +577,20 @@ func onReady() {
 
 var ksBusy atomic.Bool
 
+// strictText — состояние строгого режима для журнала.
+func strictText() string {
+	switch {
+	case killSwitchActive():
+		return "БЛОКИРУЕТ (обрыв)"
+	case strictArmed():
+		return "вкл (ждёт обрыва)"
+	}
+	return "выкл"
+}
+
 // toggleKillSwitch — пункт меню «Строгий режим».
 func toggleKillSwitch() {
-	if killSwitchActive() || ksWanted() {
+	if strictArmed() || killSwitchActive() || ksWanted() {
 		setStrictOff(true)
 		disableKillSwitch()
 		return
@@ -609,8 +620,8 @@ func strictAuto() {
 	if !strictWanted() || busy.Load() || ksBusy.Load() {
 		return
 	}
-	if killSwitchActive() {
-		return
+	if ksInstalled() {
+		return // уже включён: ждёт обрыва (strictSync)
 	}
 	if !guardOn() {
 		setGuard(true)
@@ -662,7 +673,7 @@ func enableKillSwitch() {
 	} else {
 		setInfo("Строгий режим: macOS один раз спросит пароль администратора…")
 	}
-	if err := setKillSwitch(true); err != nil {
+	if err := armKillSwitch(); err != nil {
 		if strings.Contains(err.Error(), "отменена") {
 			setStrictOff(true)
 			setInfo("Строгий режим не включён: установка отменена. Включить — пункт «Строгий режим» в меню")
@@ -671,13 +682,13 @@ func enableKillSwitch() {
 		setInfo("Строгий режим не включён: " + err.Error())
 		return
 	}
-	connLog("строгий режим ВКЛЮЧЁН — интернет только через туннель")
+	connLog("строгий режим ВКЛЮЧЁН — при обрыве VPN интернет мимо туннеля закроется до восстановления")
 	if !guardOn() {
 		setGuard(true)
 		guardTakeover()
 		go guardPass(true)
 	}
-	setInfo("Строгий режим включён: без Армении интернета нет")
+	setInfo("Строгий режим включён: при обрыве VPN интернет закроется до восстановления")
 	go refresh()
 }
 

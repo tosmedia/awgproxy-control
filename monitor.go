@@ -169,6 +169,7 @@ func monitorLoop() {
 			}
 			failStreak = 0
 			monMu.Unlock()
+			strictSync(true, map[bool]string{true: "туннель остановлен", false: "системный прокси выключен"}[lastPID == 0])
 			continue
 		}
 		lat, ok := probeTunnel()
@@ -221,7 +222,9 @@ func monitorLoop() {
 			}
 		}
 		outages = outages[:k]
+		down := curOutage != nil
 		monMu.Unlock()
+		strictSync(down, "через туннель нет ответа")
 		updateMenu()
 	}
 }

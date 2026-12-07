@@ -12,9 +12,11 @@ import (
 	"time"
 )
 
-// Строгий режим (macOS): брандмауэр pf пропускает наружу только сам туннель к серверам AWG
-// (адреса из всех профилей), локальную сеть и DHCP. Если сервер не отвечает — интернета нет
-// ни у одной программы, даже у тех, что не слушают системный прокси. DNS наружу закрыт.
+// Строгий режим (macOS) срабатывает только при обрыве VPN. Пока туннель отвечает, правил нет:
+// все программы ходят как обычно (кто через прокси, кто напрямую — например, Lamp).
+// Если туннель не отвечает (~10 с), остановлен или выключен системный прокси, брандмауэр pf
+// пропускает наружу только сам туннель к серверам AWG (адреса из всех профилей), локальную сеть
+// и DHCP, DNS наружу закрыт — до восстановления связи. Решает это одно место: strictSync.
 //
 // Устройство: один раз (пароль администратора) ставится системная служба
 // com.awgproxy.killswitch и скрипт apply.sh (владелец root). Служба следит за файлом
@@ -164,6 +166,49 @@ func ksWrite(on bool) error {
 		return err
 	}
 	return os.Rename(tmp, ksStateFile())
+}
+
+// strictArmed — строгий режим включён пользователем и служба установлена: ждёт обрыва.
+func strictArmed() bool { return strictWanted() && ksInstalled() }
+
+// strictSync — единственное место, где решается, закрывать ли интернет мимо туннеля:
+// только когда строгий режим включён и VPN сейчас не работает (down). Вызывается проверкой связи.
+func strictSync(down bool, why string) {
+	if !ksInstalled() || ksBusy.Load() {
+		return
+	}
+	want := strictWanted() && down
+	if want == ksWanted() {
+		return
+	}
+	if err := ksWrite(want); err != nil {
+		connLog("строгий режим: не удалось записать состояние: %v", err)
+		return
+	}
+	if want {
+		connLog("строгий режим: VPN не работает (%s) — интернет мимо туннеля ЗАКРЫТ до восстановления", why)
+	} else {
+		connLog("строгий режим: VPN работает — блокировка СНЯТА, программы ходят как обычно")
+	}
+	go updateMenu()
+}
+
+// armKillSwitch — включить строгий режим (ждать обрыва): при первом включении ставит службу
+// (macOS спросит пароль администратора); блокировку при этом не включает.
+func armKillSwitch() error {
+	if len(ksEndpoints()) == 0 {
+		return fmt.Errorf("не найден адрес сервера в профилях")
+	}
+	if !ksInstalled() {
+		ksEnsureAllowFile()
+		if err := ksWrite(false); err != nil {
+			return err
+		}
+		if err := ksInstall(); err != nil {
+			return err
+		}
+	}
+	return ksApplyAndWait(false)
 }
 
 // ksApplyAndWait пишет состояние и ждёт, пока служба его применит.
@@ -322,9 +367,10 @@ func killSwitchDiag() string {
 	if !ksInstalled() {
 		return "строгий режим: не установлен (выключен)\n"
 	}
-	w := map[bool]string{true: "включить", false: "выключить"}[ksWanted()]
-	return fmt.Sprintf("строгий режим: просили %s; служба: %s; серверы: %s; исключения: %s\n",
-		w, orDash(ksStatus()), strings.Join(ksEndpoints(), ", "), orDash(strings.Join(ksAllows(), ", ")))
+	w := map[bool]string{true: "включён (срабатывает только при обрыве VPN)", false: "выключен"}[strictArmed()]
+	b := map[bool]string{true: "ЗАКРЫТА", false: "снята"}[ksWanted()]
+	return fmt.Sprintf("строгий режим: %s; блокировка: %s; служба: %s; серверы: %s; исключения: %s\n",
+		w, b, orDash(ksStatus()), strings.Join(ksEndpoints(), ", "), orDash(strings.Join(ksAllows(), ", ")))
 }
 
 // ---------- кто ходит мимо туннеля ----------
